@@ -1,363 +1,356 @@
-import streamlit as st
+
+import sys
+import os
+import threading
+import queue
 import numpy as np
-import matplotlib.pyplot as plt
-from scipy.io import wavfile
-import io
+from scipy.signal import butter, lfilter, hilbert
+import scipy.io.wavfile as wav
+import sounddevice as sd
 
-st.set_page_config(page_title="Análise de Áudio com FFT", layout="wide")
+from PySide6 import QtCore, QtWidgets
+import pyqtgraph as pg
 
-st.title("🎵 Sistema Web de Análise de Áudio com FFT e Filtros Digitais")
-st.markdown("**Projeto de Processamento Digital de Sinais - IFCE**")
-st.markdown("**Implementação dos algoritmos do zero (sem scipy.signal)**")
-st.markdown("---")
+# Configurações / parâmetros
+FS = 44100
+CARRIER_DEFAULT = 12000.0   
+F_DEV_DEFAULT = 2000.0       
+CHUNK = 2048                 
+LP_CUTOFF = 4000.0           
+DTYPE = 'float32'
 
-def fft_recursive(x):
+
+def butter_lowpass(data, cutoff=LP_CUTOFF, fs=FS, order=5):
+    nyq = 0.5 * fs
+    b, a = butter(order, cutoff / nyq, btype='low')
+    return lfilter(b, a, data)
+
+def am_mod_block(x, carrier_freq, fs):
+    t = np.arange(len(x)) / fs
+    return (1.0 + x) * np.cos(2*np.pi*carrier_freq*t)
+
+def fm_mod_block(x, carrier_freq, fs, f_dev, phase_state):
     """
-    Implementação recursiva da FFT usando o algoritmo de Cooley-Tukey
+    FM modulation block with stateful phase accumulator.
+    phase_state: dict with 'phase_acc' (scalar)
+    Returns modulated block and updates phase_state.
     """
-    N = len(x)
+    x = x - np.mean(x)
+    maxval = np.max(np.abs(x)) + 1e-9
+    x = x / maxval 
     
-    if N <= 1:
-        return x
-    
-    even = fft_recursive(x[0::2])
-    odd = fft_recursive(x[1::2])
-    
-    T = np.exp(-2j * np.pi * np.arange(N) / N)
-    
-    return np.concatenate([even + T[:N//2] * odd,
-                          even + T[N//2:] * odd])
+    delta_phase = np.cumsum(x) * (2.0 * np.pi * f_dev / fs)
+    t = np.arange(len(x)) / fs
+    base = 2*np.pi*carrier_freq*t
+    phase = phase_state.get('phase_acc', 0.0) + delta_phase
+    out = np.cos(base + phase)
+    phase_state['phase_acc'] = phase[-1]
+    return out
 
-def compute_fft(signal):
+def fm_demod_block(y, fs, f_dev, demod_state):
     """
-    Prepara o sinal e calcula a FFT
+    FM demodulation per-block. To keep continuity, uses demod_state['last_phase'].
+    Returns demodulated audio block.
     """
-    N = len(signal)
-    next_pow2 = 2**int(np.ceil(np.log2(N)))
-    signal_padded = np.zeros(next_pow2, dtype=complex)
-    signal_padded[:N] = signal
+    analytic = hilbert(y)
+    inst_phase = np.unwrap(np.angle(analytic))
     
-    return fft_recursive(signal_padded)
+    last_phase = demod_state.get('last_phase', None)
+    if last_phase is not None:
+        inst_phase = np.concatenate(([last_phase], inst_phase))
+        diff = np.diff(inst_phase)
+    else:
+        diff = np.diff(inst_phase)
+        diff = np.append(diff, diff[-1])  
+    audio = diff * (fs / (2.0 * np.pi * f_dev))
+    if last_phase is not None:
+        pass
+    else:
+        if len(audio) > len(y):
+            audio = audio[:len(y)]
+    demod_state['last_phase'] = inst_phase[-1]
+    audio = butter_lowpass(audio, cutoff=LP_CUTOFF, fs=fs, order=5)
+    return audio
 
-def compute_fft_freq(N, sample_rate):
-    """
-    Calcula as frequências correspondentes à FFT
-    """
-    return np.arange(N) * sample_rate / N
+def am_demod_block(x):
+    env = np.abs(hilbert(x))
+    env = env - np.mean(env)
+    return butter_lowpass(env, cutoff=LP_CUTOFF, fs=FS)
+
+class StreamWorker:
+    def __init__(self, mode='modulate', mod_type='FM', carrier=CARRIER_DEFAULT, f_dev=F_DEV_DEFAULT):
+        self.mode = mode  
+        self.mod_type = mod_type 
+        self.carrier = carrier
+        self.f_dev = f_dev
+
+        self.stream = None
+        self.buffer_lock = threading.Lock()
+        self.buffer = []  
+        self.running = False
+        self.phase_state = {'phase_acc': 0.0}
+        self.demod_state = {'last_phase': None}
+        self.latest_out_block = np.zeros(CHUNK, dtype=np.float32) 
+
+    def start(self):
+        if self.running:
+            return
+        self.running = True
+        self.stream = sd.Stream(samplerate=FS, blocksize=CHUNK, dtype=DTYPE,
+                                channels=1, callback=self.audio_callback, latency='low')
+        self.stream.start()
+
+    def stop(self):
+        if not self.running:
+            return
+        try:
+            self.stream.stop()
+            self.stream.close()
+        except Exception:
+            pass
+        self.stream = None
+        self.running = False
+        self.phase_state = {'phase_acc': 0.0}
+        self.demod_state = {'last_phase': None}
+
+    def audio_callback(self, indata, outdata, frames, time, status):
+        """
+        sounddevice callback. indata,outdata are shape (frames, channels)
+        """
+        if status:
+            pass
+        x = indata[:, 0].astype(np.float32)
+        if self.mode == 'modulate':
+            if self.mod_type == 'AM':
+                mod = am_mod_block(x, self.carrier, FS)
+            else:  # FM
+                mod = fm_mod_block(x, self.carrier, FS, self.f_dev, self.phase_state)
+            out = mod.astype(np.float32)
+            outdata[:, 0] = out
+            with self.buffer_lock:
+                self.buffer.append(out.copy())
+            self.latest_out_block = out.copy()
+        else:  # demodulate
+            if self.mod_type == 'AM':
+                dem = am_demod_block(x)
+            else:
+                dem = fm_demod_block(x, FS, self.f_dev, self.demod_state)
+            out = dem.astype(np.float32)
+            if len(out) < frames:
+                out = np.pad(out, (0, frames - len(out)))
+            outdata[:, 0] = out[:frames]
+            self.latest_out_block = out[:frames].copy()
+    
+
+    def clear_buffer(self):
+        with self.buffer_lock:
+            self.buffer = []
+
+    def save_buffer(self, filename='modulated.wav'):
+        with self.buffer_lock:
+            if not self.buffer:
+                return False
+            out = np.concatenate(self.buffer)
+        out = out / (np.max(np.abs(out)) + 1e-9)
+        wav.write(filename, FS, out.astype(np.float32))
+        return True
+
+    def save_array_to_wav(self, arr, filename, fs=FS):
+        arr = arr / (np.max(np.abs(arr)) + 1e-9)
+        wav.write(filename, fs, arr.astype(np.float32))
+
+class MainWindow(QtWidgets.QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("AM/FM Real-Time DSP (Simple App)")
+        self.resize(900, 600)
+
+        central = QtWidgets.QWidget()
+        self.setCentralWidget(central)
+        layout = QtWidgets.QVBoxLayout(central)
+
+        tabs = QtWidgets.QTabWidget()
+        layout.addWidget(tabs)
+
+        tab_mod = QtWidgets.QWidget()
+        tabs.addTab(tab_mod, "Modulação")
+        mod_layout = QtWidgets.QVBoxLayout(tab_mod)
+
+        controls = QtWidgets.QHBoxLayout()
+        mod_layout.addLayout(controls)
+
+        self.mod_type_combo = QtWidgets.QComboBox()
+        self.mod_type_combo.addItems(["FM", "AM"])
+        controls.addWidget(QtWidgets.QLabel("Tipo:"))
+        controls.addWidget(self.mod_type_combo)
+
+        self.carrier_spin = QtWidgets.QSpinBox()
+        self.carrier_spin.setRange(1000, 20000)
+        self.carrier_spin.setValue(int(CARRIER_DEFAULT))
+        controls.addWidget(QtWidgets.QLabel("Carrier (Hz):"))
+        controls.addWidget(self.carrier_spin)
+
+        self.fdev_spin = QtWidgets.QSpinBox()
+        self.fdev_spin.setRange(100, 5000)
+        self.fdev_spin.setValue(int(F_DEV_DEFAULT))
+        controls.addWidget(QtWidgets.QLabel("Deviation (Hz):"))
+        controls.addWidget(self.fdev_spin)
+
+        controls.addStretch()
+
+        self.start_mod_btn = QtWidgets.QPushButton("Start Modulate")
+        controls.addWidget(self.start_mod_btn)
+        self.stop_mod_btn = QtWidgets.QPushButton("Stop")
+        controls.addWidget(self.stop_mod_btn)
+        self.save_mod_btn = QtWidgets.QPushButton("Save Modulated")
+        controls.addWidget(self.save_mod_btn)
+
+        self.plot_widget = pg.PlotWidget(title="Último bloco de saída (modulado/demodulado)")
+        self.plot_curve = self.plot_widget.plot(pen='y')
+        mod_layout.addWidget(self.plot_widget)
+
+        tab_dem = QtWidgets.QWidget()
+        tabs.addTab(tab_dem, "Demodulação")
+        dem_layout = QtWidgets.QVBoxLayout(tab_dem)
+
+        dem_controls = QtWidgets.QHBoxLayout()
+        dem_layout.addLayout(dem_controls)
+
+        self.dem_type_combo = QtWidgets.QComboBox()
+        self.dem_type_combo.addItems(["FM", "AM"])
+        dem_controls.addWidget(QtWidgets.QLabel("Tipo Demodulação:"))
+        dem_controls.addWidget(self.dem_type_combo)
+
+        self.start_dem_live_btn = QtWidgets.QPushButton("Start Demodulate (Live)")
+        dem_controls.addWidget(self.start_dem_live_btn)
+        self.stop_dem_btn = QtWidgets.QPushButton("Stop")
+        dem_controls.addWidget(self.stop_dem_btn)
+
+        dem_controls.addStretch()
+        self.load_file_btn = QtWidgets.QPushButton("Load & Demodulate File")
+        dem_controls.addWidget(self.load_file_btn)
+        self.save_dem_btn = QtWidgets.QPushButton("Save Demodulated (Last)")
+        dem_controls.addWidget(self.save_dem_btn)
+
+        self.dem_plot_widget = pg.PlotWidget(title="Último bloco demodulado / arquivo demodulado")
+        self.dem_plot_curve = self.dem_plot_widget.plot(pen='c')
+        dem_layout.addWidget(self.dem_plot_widget)
+
+        self.statusbar = self.statusBar()
+
+        self.worker = None
+
+        self.timer = QtCore.QTimer()
+        self.timer.setInterval(60)  # ~16 FPS
+        self.timer.timeout.connect(self.update_plot)
+        self.timer.start()
+
+        self.start_mod_btn.clicked.connect(self.start_modulate)
+        self.stop_mod_btn.clicked.connect(self.stop_stream)
+        self.save_mod_btn.clicked.connect(self.save_modulated)
+
+        self.start_dem_live_btn.clicked.connect(self.start_demodulate_live)
+        self.stop_dem_btn.clicked.connect(self.stop_stream)
+        self.load_file_btn.clicked.connect(self.load_and_demodulate_file)
+        self.save_dem_btn.clicked.connect(self.save_last_demodulated)
+
+        self.last_demodulated = None
+
+    def start_modulate(self):
+        if self.worker and self.worker.running:
+            self.statusbar.showMessage("Stream já em execução. Pare antes.")
+            return
+        mtype = self.mod_type_combo.currentText()
+        carrier = float(self.carrier_spin.value())
+        fdev = float(self.fdev_spin.value())
+        self.worker = StreamWorker(mode='modulate', mod_type=mtype, carrier=carrier, f_dev=fdev)
+        try:
+            self.worker.start()
+            self.statusbar.showMessage(f"Modulando ({mtype}) — Carrier {carrier} Hz, Dev {fdev} Hz")
+        except Exception as e:
+            self.statusbar.showMessage(f"Erro ao iniciar stream: {e}")
+
+    def start_demodulate_live(self):
+        if self.worker and self.worker.running:
+            self.statusbar.showMessage("Stream já em execução. Pare antes.")
+            return
+        dtype = self.dem_type_combo.currentText()
+        self.worker = StreamWorker(mode='demodulate', mod_type=dtype, carrier=CARRIER_DEFAULT, f_dev=F_DEV_DEFAULT)
+        try:
+            self.worker.start()
+            self.statusbar.showMessage(f"Demodulação ao vivo ({dtype}) iniciada")
+        except Exception as e:
+            self.statusbar.showMessage(f"Erro ao iniciar stream: {e}")
+
+    def stop_stream(self):
+        if self.worker:
+            self.worker.stop()
+            self.statusbar.showMessage("Stream parado.")
+            self.worker = None
+        else:
+            self.statusbar.showMessage("Nenhum stream ativo.")
+
+    def save_modulated(self):
+        if not self.worker:
+            self.statusbar.showMessage("Nenhum stream ativo para salvar.")
+            return
+        success = self.worker.save_buffer('modulated.wav')
+        if success:
+            self.statusbar.showMessage("Arquivo salvo: modulated.wav")
+        else:
+            self.statusbar.showMessage("Buffer vazio — nada para salvar.")
+
+    def update_plot(self):
+        if self.worker:
+            data = self.worker.latest_out_block
+            if data is not None and len(data) > 0:
+                x = np.arange(len(data)) / FS
+                self.plot_curve.setData(x, data)
+        if self.last_demodulated is not None:
+            arr = self.last_demodulated
+            L = min(len(arr), 4096)
+            x = np.arange(L) / FS
+            self.dem_plot_curve.setData(x, arr[:L])
+
+    def load_and_demodulate_file(self):
+        fname, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Abrir WAV modulado", ".", "WAV files (*.wav)")
+        if not fname:
+            return
+        try:
+            fs_in, data = wav.read(fname)
+            data = data.astype(np.float32)
+            if data.ndim > 1:
+                data = np.mean(data, axis=1)
+            dtype = self.dem_type_combo.currentText()
+            if dtype == 'AM':
+                dem = am_demod_block(data)
+            else:
+                analytic = hilbert(data)
+                inst_phase = np.unwrap(np.angle(analytic))
+                inst_freq = np.diff(inst_phase)
+                inst_freq = np.append(inst_freq, inst_freq[-1])
+                dem = inst_freq * (fs_in / (2.0 * np.pi * F_DEV_DEFAULT))
+                dem = butter_lowpass(dem, cutoff=LP_CUTOFF, fs=fs_in)
+            dem = dem / (np.max(np.abs(dem)) + 1e-9)
+            wav.write("demodulated_from_file.wav", fs_in, dem.astype(np.float32))
+            self.last_demodulated = dem
+            self.statusbar.showMessage("Demodulado e salvo: demodulated_from_file.wav")
+        except Exception as e:
+            self.statusbar.showMessage(f"Erro ao processar arquivo: {e}")
+
+    def save_last_demodulated(self):
+        if self.last_demodulated is None:
+            self.statusbar.showMessage("Nenhum sinal demodulado para salvar.")
+            return
+        wav.write("last_demodulated.wav", FS, (self.last_demodulated.astype(np.float32)))
+        self.statusbar.showMessage("Salvo: last_demodulated.wav")
 
 
-def design_fir_lowpass(cutoff_freq, sample_rate, num_taps=51):
-    """
-    Projeta um filtro FIR passa-baixa usando o método da janela (Hamming)
-    """
-    nyquist = sample_rate / 2
-    cutoff_normalized = cutoff_freq / nyquist
-    
-    n = np.arange(num_taps)
-    center = (num_taps - 1) / 2
-    h = np.sinc(2 * cutoff_normalized * (n - center))
-    
-    window = 0.54 - 0.46 * np.cos(2 * np.pi * n / (num_taps - 1))
-    h = h * window
-    
-    h = h / np.sum(h)
-    
-    return h
+def main():
+    app = QtWidgets.QApplication(sys.argv)
+    win = MainWindow()
+    win.show()
+    sys.exit(app.exec())
 
-def design_fir_highpass(cutoff_freq, sample_rate, num_taps=51):
-    """
-    Projeta um filtro FIR passa-alta usando inversão espectral
-    """
-    h_lp = design_fir_lowpass(cutoff_freq, sample_rate, num_taps)
-    
-    h_hp = -h_lp
-    h_hp[num_taps // 2] += 1  
-    
-    return h_hp
-
-def design_fir_notch(freq_to_remove, sample_rate, num_taps=51, bandwidth=100):
-    """
-    Projeta um filtro FIR notch (rejeita-faixa)
-    Combina passa-baixa e passa-alta
-    """
-    h_lp = design_fir_lowpass(freq_to_remove - bandwidth/2, sample_rate, num_taps)
-    h_hp = design_fir_highpass(freq_to_remove + bandwidth/2, sample_rate, num_taps)
-    
-    h_notch = h_lp + h_hp
-    
-    return h_notch
-
-def apply_fir_filter(signal, filter_coefs):
-    """
-    Aplica filtro FIR por convolução
-    """
-    N = len(signal)
-    M = len(filter_coefs)
-    output = np.zeros(N)
-    
-    for n in range(N):
-        for k in range(M):
-            if n - k >= 0:
-                output[n] += filter_coefs[k] * signal[n - k]
-    
-    return output
-
-def design_iir_butterworth_lowpass(cutoff_freq, sample_rate, order=2):
-    """
-    Projeta filtro IIR Butterworth passa-baixa de 2ª ordem usando transformação bilinear
-    Retorna coeficientes [b0, b1, b2], [a0, a1, a2]
-    """
-    nyquist = sample_rate / 2
-    wc = cutoff_freq / nyquist 
-    
-    omega_c = 2 * sample_rate * np.tan(np.pi * wc / sample_rate)
-    
-    k = np.tan(np.pi * wc / 2)
-    k2 = k * k
-    norm = 1 + np.sqrt(2) * k + k2
-    
-    b0 = k2 / norm
-    b1 = 2 * b0
-    b2 = b0
-    
-    a0 = 1
-    a1 = 2 * (k2 - 1) / norm
-    a2 = (1 - np.sqrt(2) * k + k2) / norm
-    
-    return np.array([b0, b1, b2]), np.array([a0, a1, a2])
-
-def apply_iir_filter(signal, b, a):
-    """
-    Aplica filtro IIR usando equação de diferenças
-    y[n] = b[0]*x[n] + b[1]*x[n-1] + b[2]*x[n-2] - a[1]*y[n-1] - a[2]*y[n-2]
-    """
-    N = len(signal)
-    output = np.zeros(N)
-    
-    for n in range(N):
-        output[n] = b[0] * signal[n]
-        if n >= 1:
-            output[n] += b[1] * signal[n-1]
-        if n >= 2:
-            output[n] += b[2] * signal[n-2]
-        
-        if n >= 1:
-            output[n] -= a[1] * output[n-1]
-        if n >= 2:
-            output[n] -= a[2] * output[n-2]
-    
-    return output
-
-
-def plot_waveform(audio_data, sample_rate, title="Forma de Onda"):
-    """Plota a forma de onda do sinal de áudio"""
-    time = np.linspace(0, len(audio_data) / sample_rate, num=len(audio_data))
-    
-    fig, ax = plt.subplots(figsize=(12, 4))
-    ax.plot(time, audio_data, linewidth=0.5)
-    ax.set_xlabel('Tempo (s)')
-    ax.set_ylabel('Amplitude')
-    ax.set_title(title)
-    ax.grid(True, alpha=0.3)
-    return fig
-
-def plot_fft_result(audio_data, sample_rate, title="Espectro de Frequências (FFT)"):
-    """Calcula e plota a FFT do sinal usando implementação própria"""
-    yf = compute_fft(audio_data)
-    N = len(yf)
-    xf = compute_fft_freq(N, sample_rate)
-    
-    half_N = N // 2
-    xf_pos = xf[:half_N]
-    yf_pos = 2.0/len(audio_data) * np.abs(yf[:half_N])
-    
-    fig, ax = plt.subplots(figsize=(12, 4))
-    ax.plot(xf_pos, yf_pos, linewidth=0.5)
-    ax.set_xlabel('Frequência (Hz)')
-    ax.set_ylabel('Magnitude')
-    ax.set_title(title)
-    ax.grid(True, alpha=0.3)
-    ax.set_xlim([0, sample_rate/2])
-    return fig
-
-def normalize_audio(audio_data):
-    """Normaliza o áudio para evitar clipping"""
-    max_val = np.max(np.abs(audio_data))
-    if max_val > 0:
-        return audio_data / max_val
-    return audio_data
-
-
-uploaded_file = st.file_uploader("📁 Faça upload de um arquivo de áudio (.wav)", type=['wav'])
-
-if uploaded_file is not None:
-    sample_rate, audio_data = wavfile.read(uploaded_file)
-    
-    if len(audio_data.shape) == 2:
-        audio_data = np.mean(audio_data, axis=1)
-    
-    audio_data = audio_data.astype(float)
-    audio_data = normalize_audio(audio_data)
-    
-    st.success(f"✅ Áudio carregado com sucesso! Taxa de amostragem: {sample_rate} Hz")
-    
-    duration = len(audio_data) / sample_rate
-    st.info(f"📊 Duração: {duration:.2f} segundos | Amostras: {len(audio_data)}")
-    
-    st.subheader("🔊 Áudio Original")
-    uploaded_file.seek(0)
-    st.audio(uploaded_file, format='audio/wav')
-    
-    st.subheader("📈 Forma de Onda Original")
-    fig_original = plot_waveform(audio_data, sample_rate, "Sinal Original")
-    st.pyplot(fig_original)
-    
-    st.subheader("📊 Espectro de Frequências Original (FFT - Implementação Própria)")
-    with st.spinner("Calculando FFT..."):
-        fig_fft_original = plot_fft_result(audio_data, sample_rate, "Espectro Original")
-        st.pyplot(fig_fft_original)
-    
-    st.markdown("---")
-    
-    st.header("🎛️ Aplicar Filtros Digitais (Implementação Própria)")
-    
-    col1, col2 = st.columns([1, 2])
-    
-    with col1:
-        filter_implementation = st.radio(
-            "Implementação do Filtro",
-            ["FIR (Finite Impulse Response)", "IIR (Infinite Impulse Response)"]
-        )
-        
-        filter_type = st.selectbox(
-            "Tipo de Filtro",
-            ["Nenhum", "Passa-Baixa", "Passa-Alta", "Notch (Rejeita-Faixa)"]
-        )
-        
-        if filter_type != "Nenhum":
-            if filter_implementation == "FIR (Finite Impulse Response)":
-                num_taps = st.slider("Número de Taps (ordem do filtro)", 11, 101, 51, step=10)
-                
-                if filter_type in ["Passa-Baixa", "Passa-Alta"]:
-                    cutoff = st.slider("Frequência de Corte (Hz)", 100, sample_rate//2, 1000)
-                elif filter_type == "Notch (Rejeita-Faixa)":
-                    freq_notch = st.slider("Frequência a Remover (Hz)", 50, sample_rate//2, 1000)
-                    bandwidth = st.slider("Largura de Banda (Hz)", 50, 500, 100)
-            
-            else:  # IIR
-                st.info("Filtro Butterworth de 2ª ordem")
-                
-                if filter_type == "Passa-Baixa":
-                    cutoff = st.slider("Frequência de Corte (Hz)", 100, sample_rate//2, 1000)
-                else:
-                    st.warning("IIR Passa-Alta e Notch: use FIR para melhor resultado")
-    
-    with col2:
-        if filter_type != "Nenhum":
-            with st.spinner("Aplicando filtro..."):
-                if filter_implementation == "FIR (Finite Impulse Response)":
-                    if filter_type == "Passa-Baixa":
-                        h = design_fir_lowpass(cutoff, sample_rate, num_taps)
-                        filtered_audio = apply_fir_filter(audio_data, h)
-                        st.info(f"🔽 Filtro FIR Passa-Baixa aplicado ({num_taps} taps, corte em {cutoff} Hz)")
-                        
-                    elif filter_type == "Passa-Alta":
-                        h = design_fir_highpass(cutoff, sample_rate, num_taps)
-                        filtered_audio = apply_fir_filter(audio_data, h)
-                        st.info(f"🔼 Filtro FIR Passa-Alta aplicado ({num_taps} taps, corte em {cutoff} Hz)")
-                        
-                    elif filter_type == "Notch (Rejeita-Faixa)":
-                        h = design_fir_notch(freq_notch, sample_rate, num_taps, bandwidth)
-                        filtered_audio = apply_fir_filter(audio_data, h)
-                        st.info(f"🚫 Filtro FIR Notch aplicado ({num_taps} taps, removendo {freq_notch}±{bandwidth/2} Hz)")
-                
-                else:  # IIR
-                    if filter_type == "Passa-Baixa":
-                        b, a = design_iir_butterworth_lowpass(cutoff, sample_rate, order=2)
-                        filtered_audio = apply_iir_filter(audio_data, b, a)
-                        st.info(f"🔽 Filtro IIR Butterworth Passa-Baixa aplicado (ordem 2, corte em {cutoff} Hz)")
-                    else:
-                        st.error("Apenas Passa-Baixa disponível para IIR nesta implementação")
-                        filtered_audio = audio_data
-                
-                filtered_audio = normalize_audio(filtered_audio)
-                
-            st.markdown("---")
-            
-            st.subheader("📈 Comparação: Original vs Filtrado")
-            
-            col_a, col_b = st.columns(2)
-            
-            with col_a:
-                st.markdown("**Sinal Original**")
-                fig_orig = plot_waveform(audio_data, sample_rate, "Original")
-                st.pyplot(fig_orig)
-                
-            with col_b:
-                st.markdown("**Sinal Filtrado**")
-                fig_filt = plot_waveform(filtered_audio, sample_rate, "Filtrado")
-                st.pyplot(fig_filt)
-            
-            st.subheader("📊 Comparação de Espectros (FFT)")
-            
-            col_c, col_d = st.columns(2)
-            
-            with col_c:
-                st.markdown("**Espectro Original**")
-                with st.spinner("Calculando FFT..."):
-                    fig_fft_orig = plot_fft_result(audio_data, sample_rate, "FFT Original")
-                    st.pyplot(fig_fft_orig)
-                
-            with col_d:
-                st.markdown("**Espectro Filtrado**")
-                with st.spinner("Calculando FFT..."):
-                    fig_fft_filt = plot_fft_result(filtered_audio, sample_rate, "FFT Filtrado")
-                    st.pyplot(fig_fft_filt)
-            
-            st.markdown("---")
-            st.subheader("💾 Download do Áudio Processado")
-            
-            filtered_audio_int = np.int16(filtered_audio * 32767)
-            
-            buffer = io.BytesIO()
-            wavfile.write(buffer, sample_rate, filtered_audio_int)
-            buffer.seek(0)
-            
-            st.audio(buffer, format='audio/wav')
-            
-            buffer.seek(0)
-            st.download_button(
-                label="⬇️ Baixar Áudio Filtrado",
-                data=buffer,
-                file_name="audio_filtrado.wav",
-                mime="audio/wav"
-            )
-
-else:
-    st.info("👆 Faça upload de um arquivo .wav para começar a análise")
-    
-    st.markdown("""
-    ### 📖 Como usar:
-    1. **Upload**: Carregue um arquivo de áudio no formato .wav
-    2. **Visualização**: Observe a forma de onda e o espectro de frequências original
-    3. **Filtragem**: Selecione o tipo de implementação (FIR ou IIR) e configure o filtro
-    4. **Análise**: Compare os resultados antes e depois da filtragem
-    5. **Download**: Baixe o áudio processado
-    
-    ### 🎛️ Implementações:
-    - **FFT**: Algoritmo de Cooley-Tukey (recursivo)
-    - **Filtros FIR**: Método da janela (Hamming) com convolução manual
-    - **Filtros IIR**: Butterworth com transformação bilinear
-    
-    ### 📚 Algoritmos implementados do zero:
-    ✅ FFT recursiva (Cooley-Tukey)  
-    ✅ Projeto de filtros FIR (janela de Hamming)  
-    ✅ Convolução para aplicação de FIR  
-    ✅ Projeto de filtros IIR Butterworth  
-    ✅ Equação de diferenças para IIR  
-    """)
-
-st.markdown("---")
-st.markdown("**Desenvolvido por:** Luiz Henrique Teixeira Viana | **Instituto:** IFCE")
-st.markdown("**Disciplina:** Processamento Digital de Sinais")
-st.markdown("*Todos os algoritmos de FFT e filtragem foram implementados do zero*")
+if __name__ == "__main__":
+    main()
